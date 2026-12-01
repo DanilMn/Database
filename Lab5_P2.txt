@@ -1,0 +1,146 @@
+USE steam_catalog_lab;
+
+-- 1. Неявное соединение таблиц
+SELECT g.app_id, g.game_name, d.developer_name, p.publisher_name
+FROM Games g, Developers d, Publishers p
+WHERE g.developer_id = d.developer_id
+  AND g.publisher_id = p.publisher_id
+  AND g.release_date >= '2015-01-01'
+ORDER BY g.game_name ASC;
+
+-- 2. Явное соединение таблиц с помощью JOIN.
+SELECT g.app_id, g.game_name, t.tag_name
+FROM Games AS g
+JOIN GameTags AS gt ON g.app_id = gt.app_id
+JOIN Tags AS t ON gt.tag_id = t.tag_id
+ORDER BY g.game_name, t.tag_name;
+
+-- 3. Агрегирующие функции
+SELECT
+    currency,
+    COUNT(*) AS price_records,
+    SUM(price) AS total_price,
+    AVG(price) AS average_price,
+    MAX(price) AS maximum_price,
+    MIN(price) AS minimum_price
+FROM Prices
+GROUP BY currency;
+
+-- 4. GROUP BY и HAVING
+SELECT d.developer_name, COUNT(g.app_id) AS games_count
+FROM Developers AS d
+JOIN Games AS g ON d.developer_id = g.developer_id
+GROUP BY d.developer_id, d.developer_name
+HAVING COUNT(g.app_id) >= 2
+ORDER BY games_count DESC;
+
+-- 5. Вложенный подзапрос с IN
+SELECT app_id, game_name
+FROM Games
+WHERE app_id IN (
+    SELECT app_id
+    FROM GameTags
+    WHERE tag_id IN (
+        SELECT tag_id
+        FROM Tags
+        WHERE tag_name = 'RPG'
+    )
+)
+ORDER BY game_name;
+
+-- 6. Вложенный подзапрос с ALL
+SELECT g.game_name, p.price
+FROM Games AS g
+JOIN Prices AS p ON g.app_id = p.app_id
+WHERE p.price > ALL (
+    SELECT p2.price
+    FROM Prices AS p2
+    JOIN Games AS g2 ON p2.app_id = g2.app_id
+    WHERE g2.developer_id = 1
+)
+ORDER BY p.price DESC;
+
+-- 7. Функция управления потоком IF
+SELECT
+    app_id,
+    game_name,
+    IF(is_available = 1, 'Available', 'Unavailable') AS availability_status
+FROM Games
+ORDER BY game_name;
+
+-- 8. Представление (VIEW) для часто используемого каталога игр.
+CREATE OR REPLACE VIEW vw_game_catalog AS
+SELECT
+    g.app_id,
+    g.game_name,
+    d.developer_name,
+    p.publisher_name,
+    g.release_date,
+    g.is_available
+FROM Games AS g
+JOIN Developers AS d ON g.developer_id = d.developer_id
+JOIN Publishers AS p ON g.publisher_id = p.publisher_id;
+
+SELECT * FROM vw_game_catalog ORDER BY game_name;
+
+-- 9. Временное представление в рамках запроса
+WITH game_price_stats AS (
+    SELECT
+        app_id,
+        AVG(price) AS average_price,
+        MAX(price) AS maximum_price
+    FROM Prices
+    GROUP BY app_id
+)
+SELECT
+    g.game_name,
+    gps.average_price,
+    gps.maximum_price
+FROM Games AS g
+JOIN game_price_stats AS gps ON g.app_id = gps.app_id
+ORDER BY gps.average_price DESC;
+
+-- 10. Анализ запроса и создание индекса. 
+EXPLAIN
+SELECT app_id, game_name, release_date
+FROM Games
+WHERE release_date >= '2015-01-01'
+ORDER BY release_date;
+
+-- Создание индекса
+CREATE INDEX idx_games_release_date ON Games(release_date);
+
+-- План выполнения после создания индекса.
+EXPLAIN
+SELECT app_id, game_name, release_date
+FROM Games
+WHERE release_date >= '2015-01-01'
+ORDER BY release_date;
+
+-- 11. Транзакция: временно меняем цену Portal 2 и затем отменяем изменение.
+
+UPDATE Prices
+SET price = 8.99
+WHERE app_id = 620;
+
+SELECT app_id, price, currency
+FROM Prices
+WHERE app_id = 620;
+
+ROLLBACK;
+
+-- Проверяем, что исходная цена восстановлена.
+SELECT app_id, price, currency
+FROM Prices
+WHERE app_id = 620;
+
+-- 12. Подготовленный запрос: поиск игр по ID разработчика.
+SET @developer_id = 1;
+
+PREPARE stmt_games_by_developer FROM
+'SELECT app_id, game_name FROM Games WHERE developer_id = ? ORDER BY game_name';
+
+EXECUTE stmt_games_by_developer USING @developer_id;
+
+DEALLOCATE PREPARE stmt_games_by_developer;
+
