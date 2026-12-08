@@ -27,10 +27,14 @@ DELIMITER $$
 
 CREATE PROCEDURE save_price_statistics()
 BEGIN
+    DECLARE v_row_count INT DEFAULT 0;
+    SELECT COUNT(*) INTO v_row_count
+    FROM PRICES;
+
     INSERT INTO PriceStatistics (
-        calculation_date, average_price, total_price, maximum_price, minimum_price
+        calculation_date, average_price, total_price, maximum_price, minimum_price, total_rows
     )
-    SELECT CURDATE(), AVG(price), SUM(price), MAX(price), MIN(price)
+    SELECT CURDATE(), AVG(price), SUM(price), MAX(price), MIN(price), v_row_count
     FROM Prices;
 END$$
 
