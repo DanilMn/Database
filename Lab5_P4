@@ -1,0 +1,164 @@
+USE steam_catalog_lab;
+
+CREATE TABLE PriceHistoryImport (
+    app_id INT NOT NULL,
+    price_text VARCHAR(20),
+    currency_text VARCHAR(10),
+    date_text VARCHAR(10) NOT NULL
+) DEFAULT CHARACTER SET utf8mb4;
+
+LOAD DATA LOCAL INFILE 'G:/311/1/steam_price_history.csv'
+INTO TABLE PriceHistoryImport
+CHARACTER SET utf8mb4
+FIELDS TERMINATED BY ';'
+LINES TERMINATED BY '\n'
+IGNORE 1 LINES
+(app_id, @price_text, @currency_text, date_text)
+SET price_text = NULLIF(TRIM(@price_text), ''),
+    currency_text = NULLIF(TRIM(@currency_text), '');
+-- Проверяем загрузку, должна быть 31 строка
+SELECT COUNT(*) AS loaded_rows FROM PriceHistoryImport;
+
+-- 2. Проверка пропусков и поиск полных дубликатов.
+-- ISNULL пропуск цены или валюты
+-- COALESCE вывод записи вместо Null, что то заданное
+SELECT app_id, date_text,
+       COALESCE(price_text, 'Missing price') AS price_value,
+       COALESCE(currency_text, 'Missing currency') AS currency_value
+FROM PriceHistoryImport
+WHERE ISNULL(price_text) OR ISNULL(currency_text);
+-- Группируем по четырём полям, чтобы найти полные совпадения
+-- HAVING оставляет группы, в которых одна и та же строка встречается больше одного раза.
+SELECT app_id, price_text, currency_text, date_text, COUNT(*) AS copies
+FROM PriceHistoryImport
+GROUP BY app_id, price_text, currency_text, date_text
+HAVING COUNT(*) > 1;
+
+-- 3 и 4. Унификация валюты, преобразование цены и даты.
+-- Строку без цены исключаем из расчётов, DISTINCT убирает дубликат.
+-- Очищенные данные сохраняем во временной таблице
+-- REPLACE меняет запятую на точку. CONVERT переводит цену в число
+-- UPPER и TRIM приводят написание валюты к общему виду, CASE заменяет варианты на EUR.
+CREATE TEMPORARY TABLE PriceHistoryClean AS
+SELECT DISTINCT
+       app_id,
+       CONVERT(REPLACE(price_text, ',', '.'), DECIMAL(10,2)) AS price,
+       CASE
+           WHEN UPPER(TRIM(currency_text)) IN ('EUR', 'EURO', '€') THEN 'EUR'
+           ELSE COALESCE(currency_text, 'EUR')
+       END AS currency,
+       STR_TO_DATE(date_text, '%d.%m.%Y') AS price_date
+FROM PriceHistoryImport
+WHERE price_text IS NOT NULL;
+-- Просматриваем обработанные данные
+SELECT *
+FROM PriceHistoryClean
+ORDER BY app_id, price_date;
+
+-- 5. Выбросы по 1,5 IQR отдельно для каждой игры.
+-- ROW_NUMBER нумерует цены от меньшей к большей, COUNT считает наблюдения каждой игры.
+-- PARTITION BY app_id выполняет оба расчёта отдельно для каждой игры
+-- CASE оставляет цену на нужной позиции, а MAX переносит её на все строки игры
+-- IQR разница между Q3 и Q1. За пределами Q1 1,5 × IQR и Q3 + 1,5 × IQR ставим is_outlier = 1.
+CREATE TEMPORARY TABLE PriceHistoryChecked AS
+WITH ranked_prices AS (
+    SELECT app_id, price, currency, price_date,
+           ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY price, price_date) AS rn,
+           COUNT(*) OVER (PARTITION BY app_id) AS n
+    FROM PriceHistoryClean
+),
+quartiles AS (
+    SELECT app_id, price, currency, price_date,
+           MAX(CASE WHEN rn = CEIL(0.25 * n) THEN price END)
+               OVER (PARTITION BY app_id) AS q1,
+           MAX(CASE WHEN rn = CEIL(0.75 * n) THEN price END)
+               OVER (PARTITION BY app_id) AS q3
+    FROM ranked_prices
+)
+SELECT app_id, price, currency, price_date, q1, q3,
+       price < q1 - 1.5 * (q3 - q1)
+           OR price > q3 + 1.5 * (q3 - q1) AS is_outlier
+FROM quartiles;
+-- Выводим найденные выбросы вместе с нижней и верхней границами
+SELECT app_id, price_date, price, currency,
+       q1 - 1.5 * (q3 - q1) AS lower_bound,
+       q3 + 1.5 * (q3 - q1) AS upper_bound
+FROM PriceHistoryChecked
+WHERE is_outlier = 1;
+
+-- 6. Описательная статистика
+-- Сортируем все цены без выбросов и нумеруем их для расчёта медианы и квартилей
+-- STDDEV_SAMP считает выборочное стандартное отклонение цен.
+WITH ordered_prices AS (
+    SELECT price,
+           ROW_NUMBER() OVER (ORDER BY price, app_id, price_date) AS rn,
+           COUNT(*) OVER () AS n
+    FROM PriceHistoryChecked
+    WHERE is_outlier = 0
+)
+SELECT COUNT(*) AS observations,
+       ROUND(AVG(price), 2) AS mean_price,
+       ROUND(STDDEV_SAMP(price), 2) AS stddev_price,
+       MIN(price) AS min_price,
+       MAX(price) AS max_price,
+       MAX(CASE WHEN rn = CEIL(0.25 * n) THEN price END) AS q1,
+       ROUND(AVG(CASE
+           WHEN rn IN (FLOOR((n + 1) / 2), CEIL((n + 1) / 2)) THEN price
+       END), 2) AS median_price,
+       MAX(CASE WHEN rn = CEIL(0.75 * n) THEN price END) AS q3
+FROM ordered_prices;
+-- GROUP BY price собирает одинаковые цены, COUNT считает частоту каждой цены.
+-- DENSE_RANK присваивает ранг 1 ценам с максимальной частотой.
+WITH price_frequencies AS (
+    SELECT price, COUNT(*) AS frequency
+    FROM PriceHistoryChecked
+    WHERE is_outlier = 0
+    GROUP BY price
+),
+ranked_frequencies AS (
+    SELECT price, frequency,
+           DENSE_RANK() OVER (ORDER BY frequency DESC) AS frequency_rank
+    FROM price_frequencies
+)
+SELECT price AS mode_price, frequency
+FROM ranked_frequencies
+WHERE frequency_rank = 1
+ORDER BY price;
+
+-- 7. Ранги игр по цене в каждую дату
+-- PARTITION BY price_date начинает нумерацию заново на каждую дату.
+-- Одинаковые цены получают одинаковый ранг.
+-- JOIN по app_id добавляет название игры из таблицы Games.
+SELECT h.price_date, g.game_name, h.price,
+       DENSE_RANK() OVER (PARTITION BY h.price_date ORDER BY h.price DESC) AS price_rank
+FROM PriceHistoryChecked AS h
+JOIN Games AS g ON g.app_id = h.app_id
+WHERE h.is_outlier = 0
+ORDER BY h.price_date, price_rank, h.app_id;
+
+-- 8. Четыре примерно равные группы наблюдений от дешёвых к дорогим.
+-- NTILE(4) делит все отсортированные наблюдения на четыре группы по числу строк.
+-- app_id и дата задают порядок строк с одинаковой ценой.
+SELECT h.price_date, g.game_name, h.price,
+       NTILE(4) OVER (ORDER BY h.price, h.app_id, h.price_date) AS price_group
+FROM PriceHistoryChecked AS h
+JOIN Games AS g ON g.app_id = h.app_id
+WHERE h.is_outlier = 0
+ORDER BY h.price, h.app_id, h.price_date;
+
+-- 9 и 10. Предыдущая цена и скользящее среднее по трём наблюдениям игры.
+-- LAG берёт предыдущую цену той же игры по дате. 
+-- price_change показывает, на сколько изменилась цена относительно предыдущего наблюдения
+-- ROWS BETWEEN 2 PRECEDING AND CURRENT ROW берёт текущую и две предыдущие строки
+-- Окно отсчитывает строки после фильтрации выбросов
+SELECT g.game_name, h.price_date, h.price,
+       LAG(h.price) OVER (PARTITION BY h.app_id ORDER BY h.price_date) AS previous_price,
+       h.price - LAG(h.price) OVER (PARTITION BY h.app_id ORDER BY h.price_date) AS price_change,
+       ROUND(AVG(h.price) OVER (
+           PARTITION BY h.app_id ORDER BY h.price_date
+           ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+       ), 2) AS moving_average
+FROM PriceHistoryChecked AS h
+JOIN Games AS g ON g.app_id = h.app_id
+WHERE h.is_outlier = 0
+ORDER BY g.game_name, h.price_date;
