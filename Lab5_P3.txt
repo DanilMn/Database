@@ -1,0 +1,155 @@
+USE steam_catalog_lab;
+
+-- 1. Хранимые процедуры
+CREATE TABLE PriceStatistics (
+    statistics_id INT PRIMARY KEY AUTO_INCREMENT,
+    calculation_date DATE NOT NULL,
+    average_price DECIMAL(12,2),
+    total_price DECIMAL(18,2),
+    maximum_price DECIMAL(10,2),
+    minimum_price DECIMAL(10,2)
+);
+
+-- Таблица для счётчика игр.
+CREATE TABLE GameCount (
+    counter_id INT PRIMARY KEY,
+    games_count INT NOT NULL
+);
+
+INSERT INTO GameCount (counter_id, games_count)
+SELECT 1, COUNT(*) FROM Games;
+
+-- Таблицы для резервных копий
+CREATE TABLE TagsBackup LIKE Tags;
+CREATE TABLE PlatformsBackup LIKE Platforms;
+
+DELIMITER $$
+
+CREATE PROCEDURE save_price_statistics()
+BEGIN
+    INSERT INTO PriceStatistics (
+        calculation_date, average_price, total_price, maximum_price, minimum_price
+    )
+    SELECT CURDATE(), AVG(price), SUM(price), MAX(price), MIN(price)
+    FROM Prices;
+END$$
+
+-- 2. Функции подсчёта игр по разработчику и по статусу доступности
+CREATE FUNCTION count_games_by_developer(p_developer_id INT)
+RETURNS INT
+READS SQL DATA
+BEGIN
+    DECLARE v_games_count INT;
+
+    SELECT COUNT(*) INTO v_games_count
+    FROM Games
+    WHERE developer_id = p_developer_id;
+
+    RETURN v_games_count;
+END$$
+
+CREATE FUNCTION count_games_by_availability(p_is_available BOOLEAN)
+RETURNS INT
+READS SQL DATA
+BEGIN
+    DECLARE v_games_count INT;
+
+    SELECT COUNT(*) INTO v_games_count
+    FROM Games
+    WHERE is_available = p_is_available;
+
+    RETURN v_games_count;
+END$$
+
+-- 3. Триггеры изменяют счётчик при добавлении/удалении игры
+CREATE TRIGGER games_after_insert
+AFTER INSERT ON Games
+FOR EACH ROW
+BEGIN
+    UPDATE GameCount
+    SET games_count = games_count + 1
+    WHERE counter_id = 1;
+END$$
+
+CREATE TRIGGER games_after_delete
+AFTER DELETE ON Games
+FOR EACH ROW
+BEGIN
+    UPDATE GameCount
+    SET games_count = games_count - 1
+    WHERE counter_id = 1;
+END$$
+
+-- 4. Процедуры с курсорами для резервного копирования
+CREATE PROCEDURE backup_tags()
+BEGIN
+    DECLARE v_tag_id INT;
+    DECLARE v_tag_name VARCHAR(100);
+    DECLARE v_done BOOLEAN DEFAULT FALSE;
+    DECLARE tag_cursor CURSOR FOR SELECT tag_id, tag_name FROM Tags;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = TRUE;
+
+    TRUNCATE TABLE TagsBackup;
+
+    OPEN tag_cursor;
+    copy_tags: LOOP
+        FETCH tag_cursor INTO v_tag_id, v_tag_name;
+        IF v_done THEN
+            LEAVE copy_tags;
+        END IF;
+
+        INSERT INTO TagsBackup (tag_id, tag_name)
+        VALUES (v_tag_id, v_tag_name);
+    END LOOP;
+    CLOSE tag_cursor;
+END$$
+
+CREATE PROCEDURE backup_platforms()
+BEGIN
+    DECLARE v_platform_id INT;
+    DECLARE v_platform_name VARCHAR(50);
+    DECLARE v_done BOOLEAN DEFAULT FALSE;
+    DECLARE platform_cursor CURSOR FOR SELECT platform_id, platform_name FROM Platforms;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = TRUE;
+
+    TRUNCATE TABLE PlatformsBackup;
+
+    OPEN platform_cursor;
+    copy_platforms: LOOP
+        FETCH platform_cursor INTO v_platform_id, v_platform_name;
+        IF v_done THEN
+            LEAVE copy_platforms;
+        END IF;
+
+        INSERT INTO PlatformsBackup (platform_id, platform_name)
+        VALUES (v_platform_id, v_platform_name);
+    END LOOP;
+    CLOSE platform_cursor;
+END$$
+
+DELIMITER ;
+
+-- Проверка процедур и функций.
+CALL save_price_statistics();
+SELECT * FROM PriceStatistics;
+
+SELECT count_games_by_developer(1) AS valve_games,
+       count_games_by_availability(TRUE) AS available_games;
+
+-- Проверка счётчика до вставки, после вставки, после удаления
+SELECT games_count FROM GameCount WHERE counter_id = 1;
+
+INSERT INTO Games (app_id, game_name, developer_id, publisher_id, is_available)
+VALUES (9999999, 'Temporary Demo Game', 1, 1, TRUE);
+
+SELECT games_count FROM GameCount WHERE counter_id = 1;
+
+DELETE FROM Games WHERE app_id = 9999999;
+
+SELECT games_count FROM GameCount WHERE counter_id = 1;
+
+-- Проверка резервных копий
+CALL backup_tags();
+CALL backup_platforms();
+SELECT * FROM TagsBackup;
+SELECT * FROM PlatformsBackup;
